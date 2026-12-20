@@ -412,6 +412,8 @@ void LiveKitRoom::disconnect_from_room() {
     }
 
     // Recreate room and delegate immediately so the object is ready for reuse.
+    // Events queued by the old delegate carry the old generation and are skipped.
+    generation_++;
     room = std::make_unique<livekit::Room>();
     delegate = std::make_unique<GodotRoomDelegate>(this);
     room->setDelegate(delegate.get());
@@ -530,7 +532,10 @@ void LiveKitRoom::GodotRoomDelegate::onParticipantConnected(livekit::Room &r, co
     std::string identity(e.participant->identity());
     std::weak_ptr<livekit::Participant> rp = r.remoteParticipant(identity);
     std::lock_guard<std::mutex> lock(room->event_mutex_);
-    room->pending_events_.push_back([this, identity, rp]() {
+    room->pending_events_.push_back([room = room, generation = generation, identity, rp]() {
+        if (room->generation_ != generation) {
+            return;
+        }
         Ref<LiveKitRemoteParticipant> p;
         p.instantiate();
         p->bind_participant(rp, identity);
@@ -545,7 +550,10 @@ void LiveKitRoom::GodotRoomDelegate::onParticipantConnected(livekit::Room &r, co
 void LiveKitRoom::GodotRoomDelegate::onParticipantDisconnected(livekit::Room &r, const livekit::ParticipantDisconnectedEvent &e) {
     std::string identity(e.participant->identity());
     std::lock_guard<std::mutex> lock(room->event_mutex_);
-    room->pending_events_.push_back([this, identity]() {
+    room->pending_events_.push_back([room = room, generation = generation, identity]() {
+        if (room->generation_ != generation) {
+            return;
+        }
         String gd_identity = String(identity.c_str());
         Ref<LiveKitRemoteParticipant> p;
         {
@@ -565,7 +573,10 @@ void LiveKitRoom::GodotRoomDelegate::onConnectionStateChanged(livekit::Room &r, 
     auto state = e.state;
     bool connecting = room->connecting_async_.load();
     std::lock_guard<std::mutex> lock(room->event_mutex_);
-    room->pending_events_.push_back([this, state, connecting]() {
+    room->pending_events_.push_back([room = room, generation = generation, state, connecting]() {
+        if (room->generation_ != generation) {
+            return;
+        }
         if (state == livekit::ConnectionState::Connected) {
             room->connection_state = STATE_CONNECTED;
             if (!connecting) {
@@ -586,7 +597,10 @@ void LiveKitRoom::GodotRoomDelegate::onDisconnected(livekit::Room &r, const live
     // onConnectionStateChanged(Disconnected) may also fire for the same
     // event — use disconnected_emitted_ to prevent a double signal.
     std::lock_guard<std::mutex> lock(room->event_mutex_);
-    room->pending_events_.push_back([this]() {
+    room->pending_events_.push_back([room = room, generation = generation]() {
+        if (room->generation_ != generation) {
+            return;
+        }
         room->connection_state = STATE_DISCONNECTED;
         if (!room->disconnected_emitted_.exchange(true)) {
             room->emit_signal("disconnected");
@@ -597,7 +611,10 @@ void LiveKitRoom::GodotRoomDelegate::onDisconnected(livekit::Room &r, const live
 void LiveKitRoom::GodotRoomDelegate::onReconnecting(livekit::Room &r, const livekit::ReconnectingEvent &e) {
     bool auto_reconnect = room->auto_reconnect_;
     std::lock_guard<std::mutex> lock(room->event_mutex_);
-    room->pending_events_.push_back([this, auto_reconnect]() {
+    room->pending_events_.push_back([room = room, generation = generation, auto_reconnect]() {
+        if (room->generation_ != generation) {
+            return;
+        }
         if (!auto_reconnect) {
             room->connection_state = STATE_DISCONNECTED;
             room->emit_signal("disconnected");
@@ -611,7 +628,10 @@ void LiveKitRoom::GodotRoomDelegate::onReconnecting(livekit::Room &r, const live
 void LiveKitRoom::GodotRoomDelegate::onReconnected(livekit::Room &r, const livekit::ReconnectedEvent &e) {
     bool auto_reconnect = room->auto_reconnect_;
     std::lock_guard<std::mutex> lock(room->event_mutex_);
-    room->pending_events_.push_back([this, auto_reconnect]() {
+    room->pending_events_.push_back([room = room, generation = generation, auto_reconnect]() {
+        if (room->generation_ != generation) {
+            return;
+        }
         if (!auto_reconnect) {
             return;
         }
@@ -624,7 +644,10 @@ void LiveKitRoom::GodotRoomDelegate::onRoomMetadataChanged(livekit::Room &r, con
     std::string old_meta(e.old_metadata);
     std::string new_meta(e.new_metadata);
     std::lock_guard<std::mutex> lock(room->event_mutex_);
-    room->pending_events_.push_back([this, old_meta, new_meta]() {
+    room->pending_events_.push_back([room = room, generation = generation, old_meta, new_meta]() {
+        if (room->generation_ != generation) {
+            return;
+        }
         room->emit_signal("room_metadata_changed",
                 String(old_meta.c_str()), String(new_meta.c_str()));
     });
@@ -634,7 +657,10 @@ void LiveKitRoom::GodotRoomDelegate::onConnectionQualityChanged(livekit::Room &r
     std::string identity(e.participant ? e.participant->identity() : "");
     int quality = (int)e.quality;
     std::lock_guard<std::mutex> lock(room->event_mutex_);
-    room->pending_events_.push_back([this, identity, quality]() {
+    room->pending_events_.push_back([room = room, generation = generation, identity, quality]() {
+        if (room->generation_ != generation) {
+            return;
+        }
         Ref<LiveKitParticipant> p = room->_find_or_create_participant_by_identity(identity);
         if (p.is_valid()) {
             room->emit_signal("connection_quality_changed", p, quality);
@@ -647,7 +673,10 @@ void LiveKitRoom::GodotRoomDelegate::onParticipantMetadataChanged(livekit::Room 
     std::string old_meta(e.old_metadata);
     std::string new_meta(e.new_metadata);
     std::lock_guard<std::mutex> lock(room->event_mutex_);
-    room->pending_events_.push_back([this, identity, old_meta, new_meta]() {
+    room->pending_events_.push_back([room = room, generation = generation, identity, old_meta, new_meta]() {
+        if (room->generation_ != generation) {
+            return;
+        }
         Ref<LiveKitParticipant> p = room->_find_or_create_participant_by_identity(identity);
         if (p.is_valid()) {
             room->emit_signal("participant_metadata_changed", p,
@@ -661,7 +690,10 @@ void LiveKitRoom::GodotRoomDelegate::onParticipantNameChanged(livekit::Room &r, 
     std::string old_name(e.old_name);
     std::string new_name(e.new_name);
     std::lock_guard<std::mutex> lock(room->event_mutex_);
-    room->pending_events_.push_back([this, identity, old_name, new_name]() {
+    room->pending_events_.push_back([room = room, generation = generation, identity, old_name, new_name]() {
+        if (room->generation_ != generation) {
+            return;
+        }
         Ref<LiveKitParticipant> p = room->_find_or_create_participant_by_identity(identity);
         if (p.is_valid()) {
             room->emit_signal("participant_name_changed", p,
@@ -677,7 +709,10 @@ void LiveKitRoom::GodotRoomDelegate::onParticipantAttributesChanged(livekit::Roo
         attrs.emplace_back(attr.key, attr.value);
     }
     std::lock_guard<std::mutex> lock(room->event_mutex_);
-    room->pending_events_.push_back([this, identity, attrs]() {
+    room->pending_events_.push_back([room = room, generation = generation, identity, attrs]() {
+        if (room->generation_ != generation) {
+            return;
+        }
         Ref<LiveKitParticipant> p = room->_find_or_create_participant_by_identity(identity);
         if (p.is_valid()) {
             Dictionary changed;
@@ -695,7 +730,10 @@ void LiveKitRoom::GodotRoomDelegate::onTrackPublished(livekit::Room &r, const li
     auto pub_sp = e.publication;
     std::string identity(e.participant ? e.participant->identity() : "");
     std::lock_guard<std::mutex> lock(room->event_mutex_);
-    room->pending_events_.push_back([this, pub_sp, identity]() {
+    room->pending_events_.push_back([room = room, generation = generation, pub_sp, identity]() {
+        if (room->generation_ != generation) {
+            return;
+        }
         Ref<LiveKitRemoteTrackPublication> pub;
         pub.instantiate();
         pub->bind_publication(pub_sp);
@@ -708,7 +746,10 @@ void LiveKitRoom::GodotRoomDelegate::onTrackUnpublished(livekit::Room &r, const 
     auto pub_sp = e.publication;
     std::string identity(e.participant ? e.participant->identity() : "");
     std::lock_guard<std::mutex> lock(room->event_mutex_);
-    room->pending_events_.push_back([this, pub_sp, identity]() {
+    room->pending_events_.push_back([room = room, generation = generation, pub_sp, identity]() {
+        if (room->generation_ != generation) {
+            return;
+        }
         Ref<LiveKitRemoteTrackPublication> pub;
         pub.instantiate();
         pub->bind_publication(pub_sp);
@@ -722,7 +763,10 @@ void LiveKitRoom::GodotRoomDelegate::onTrackSubscribed(livekit::Room &r, const l
     auto pub_sp = e.publication;
     std::string identity(e.participant ? e.participant->identity() : "");
     std::lock_guard<std::mutex> lock(room->event_mutex_);
-    room->pending_events_.push_back([this, track_sp, pub_sp, identity]() {
+    room->pending_events_.push_back([room = room, generation = generation, track_sp, pub_sp, identity]() {
+        if (room->generation_ != generation) {
+            return;
+        }
         Ref<LiveKitTrack> track;
         track.instantiate();
         track->bind_track(track_sp);
@@ -739,7 +783,10 @@ void LiveKitRoom::GodotRoomDelegate::onTrackUnsubscribed(livekit::Room &r, const
     auto pub_sp = e.publication;
     std::string identity(e.participant ? e.participant->identity() : "");
     std::lock_guard<std::mutex> lock(room->event_mutex_);
-    room->pending_events_.push_back([this, track_sp, pub_sp, identity]() {
+    room->pending_events_.push_back([room = room, generation = generation, track_sp, pub_sp, identity]() {
+        if (room->generation_ != generation) {
+            return;
+        }
         Ref<LiveKitTrack> track;
         track.instantiate();
         track->bind_track(track_sp);
@@ -755,7 +802,10 @@ void LiveKitRoom::GodotRoomDelegate::onTrackMuted(livekit::Room &r, const liveki
     auto pub_sp = e.publication;
     std::string identity(e.participant ? e.participant->identity() : "");
     std::lock_guard<std::mutex> lock(room->event_mutex_);
-    room->pending_events_.push_back([this, pub_sp, identity]() {
+    room->pending_events_.push_back([room = room, generation = generation, pub_sp, identity]() {
+        if (room->generation_ != generation) {
+            return;
+        }
         Ref<LiveKitParticipant> p = room->_find_or_create_participant_by_identity(identity);
         Ref<LiveKitTrackPublication> pub;
         pub.instantiate();
@@ -768,7 +818,10 @@ void LiveKitRoom::GodotRoomDelegate::onTrackUnmuted(livekit::Room &r, const live
     auto pub_sp = e.publication;
     std::string identity(e.participant ? e.participant->identity() : "");
     std::lock_guard<std::mutex> lock(room->event_mutex_);
-    room->pending_events_.push_back([this, pub_sp, identity]() {
+    room->pending_events_.push_back([room = room, generation = generation, pub_sp, identity]() {
+        if (room->generation_ != generation) {
+            return;
+        }
         Ref<LiveKitParticipant> p = room->_find_or_create_participant_by_identity(identity);
         Ref<LiveKitTrackPublication> pub;
         pub.instantiate();
@@ -781,7 +834,10 @@ void LiveKitRoom::GodotRoomDelegate::onLocalTrackPublished(livekit::Room &r, con
     auto pub_sp = e.publication;
     auto track_sp = e.track;
     std::lock_guard<std::mutex> lock(room->event_mutex_);
-    room->pending_events_.push_back([this, pub_sp, track_sp]() {
+    room->pending_events_.push_back([room = room, generation = generation, pub_sp, track_sp]() {
+        if (room->generation_ != generation) {
+            return;
+        }
         Ref<LiveKitLocalTrackPublication> pub;
         pub.instantiate();
         pub->bind_publication(pub_sp);
@@ -795,7 +851,10 @@ void LiveKitRoom::GodotRoomDelegate::onLocalTrackPublished(livekit::Room &r, con
 void LiveKitRoom::GodotRoomDelegate::onLocalTrackUnpublished(livekit::Room &r, const livekit::LocalTrackUnpublishedEvent &e) {
     auto pub_sp = e.publication;
     std::lock_guard<std::mutex> lock(room->event_mutex_);
-    room->pending_events_.push_back([this, pub_sp]() {
+    room->pending_events_.push_back([room = room, generation = generation, pub_sp]() {
+        if (room->generation_ != generation) {
+            return;
+        }
         Ref<LiveKitLocalTrackPublication> pub;
         pub.instantiate();
         pub->bind_publication(pub_sp);
@@ -809,7 +868,10 @@ void LiveKitRoom::GodotRoomDelegate::onUserPacketReceived(livekit::Room &r, cons
     int kind = (int)e.kind;
     std::string topic(e.topic);
     std::lock_guard<std::mutex> lock(room->event_mutex_);
-    room->pending_events_.push_back([this, data_copy, identity, kind, topic]() {
+    room->pending_events_.push_back([room = room, generation = generation, data_copy, identity, kind, topic]() {
+        if (room->generation_ != generation) {
+            return;
+        }
         PackedByteArray data;
         data.resize(data_copy.size());
         memcpy(data.ptrw(), data_copy.data(), data_copy.size());
@@ -827,7 +889,10 @@ void LiveKitRoom::GodotRoomDelegate::onE2eeStateChanged(livekit::Room &r, const 
     std::string identity(e.participant ? e.participant->identity() : "");
     int state = (int)e.state;
     std::lock_guard<std::mutex> lock(room->event_mutex_);
-    room->pending_events_.push_back([this, identity, state]() {
+    room->pending_events_.push_back([room = room, generation = generation, identity, state]() {
+        if (room->generation_ != generation) {
+            return;
+        }
         Ref<LiveKitParticipant> p = room->_find_or_create_participant_by_identity(identity);
         if (p.is_valid()) {
             room->emit_signal("e2ee_state_changed", p, state);
@@ -839,7 +904,10 @@ void LiveKitRoom::GodotRoomDelegate::onParticipantEncryptionStatusChanged(liveki
     std::string identity(e.participant ? e.participant->identity() : "");
     bool encrypted = e.is_encrypted;
     std::lock_guard<std::mutex> lock(room->event_mutex_);
-    room->pending_events_.push_back([this, identity, encrypted]() {
+    room->pending_events_.push_back([room = room, generation = generation, identity, encrypted]() {
+        if (room->generation_ != generation) {
+            return;
+        }
         Ref<LiveKitParticipant> p = room->_find_or_create_participant_by_identity(identity);
         if (p.is_valid()) {
             room->emit_signal("participant_encryption_status_changed", p, encrypted);

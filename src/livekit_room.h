@@ -44,10 +44,11 @@ private:
     class GodotRoomDelegate : public livekit::RoomDelegate {
     private:
         LiveKitRoom *room;
+        uint64_t generation;
 
     public:
         GodotRoomDelegate(LiveKitRoom *p_room) :
-                room(p_room) {}
+                room(p_room), generation(p_room->generation_) {}
 
         void onParticipantConnected(livekit::Room &r, const livekit::ParticipantConnectedEvent &e) override;
         void onParticipantDisconnected(livekit::Room &r, const livekit::ParticipantDisconnectedEvent &e) override;
@@ -106,6 +107,7 @@ private:
     // threads; poll_events() drains and executes them on the main thread.
     std::mutex event_mutex_;
     std::vector<std::function<void()>> pending_events_;
+    uint64_t generation_ = 0;
 #ifdef LIVEKIT_E2EE_SUPPORTED
     Ref<LiveKitE2eeManager> e2ee_manager_;
 #endif
