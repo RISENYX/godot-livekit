@@ -20,6 +20,8 @@ LIVEKIT_VERSION="1.13.1"
 LIVEKIT_SDK_DIR="livekit-sdk"
 # LiveKit publishes no Android or iOS build of the C++ SDK, so those build it from the same release with this patch.
 LIVEKIT_MOBILE_PATCH="patches/client-sdk-cpp-mobile.patch"
+# The libraries an Android build of the SDK consists of. Apps need both, next to the extension.
+ANDROID_SDK_LIBS=(liblivekit.so liblivekit_ffi.so)
 # Cross-compiling the SDK needs a protoc for the build machine that matches its vendored protobuf.
 PROTOC_VERSION="25.3"
 # protoc runs on the build machine, so there's one download per host.
@@ -69,16 +71,18 @@ verify_checksum() {
 
 # --- Helper Functions ---
 BUILD_TARGET="template_release"
+PRECISION="single"
 
 show_usage() {
-    echo -e "${YELLOW}Usage: $0 [linux|macos|windows|android|ios|web] [arm64|x86_64] [--simulator] [--debug]${NC}"
+    echo -e "${YELLOW}Usage: $0 [linux|macos|windows|android|ios|web] [arm64|x86_64] [--simulator] [--debug] [precision=single|precision=double]${NC}"
     echo "  linux: Build for Linux (x86_64)"
     echo "  macos [arm64|x86_64]: Build for macOS (defaults to host arch)"
-    echo "  windows: Build for Windows (x86_64, cross-compile)"
+    echo "  windows: Build for Windows (x86_64, native MSVC build)"
     echo "  android [arm64|x86_64]: Build for Android (defaults to arm64, requires ANDROID_NDK_ROOT)"
     echo "  ios [--simulator]: Build for iOS devices or the iOS simulator (arm64, requires Xcode)"
     echo "  web: Build for the web (wasm32, single-threaded, requires emcc from emsdk on PATH)"
     echo "  --debug: Build debug variant (template_debug) instead of release"
+    echo "  precision=double: Build for a custom double-precision Godot (default: single)"
     exit 1
 }
 
@@ -113,6 +117,15 @@ setup_macos() {
 }
 
 setup_windows() {
+    # The published LiveKit SDK's C++ libraries use the MSVC ABI. A Linux
+    # MinGW cross-build cannot link them; fail before downloading dependencies.
+    case "$(uname -s)" in
+        MINGW*|MSYS*|CYGWIN*) ;;
+        *)
+            echo -e "${RED}The published Windows LiveKit C++ SDK requires a native MSVC build on Windows. Linux/MinGW cross-compilation is not supported with these SDK libraries.${NC}"
+            exit 1
+            ;;
+    esac
     PLATFORM="windows"
     ARCH="x86_64"
     SCONS_FLAGS="platform=windows arch=x86_64"
@@ -175,14 +188,20 @@ build_godotcpp() {
             ls godot-cpp/bin | grep -q '\.web\.' && other_pointer_size=true
         fi
     fi
+    # The generated Godot ABI bindings also differ by real_t precision.
+    # Older caches without a precision marker are single-precision.
+    local cached_precision="single"
+    if [ -f godot-cpp/.precision ]; then
+        cached_precision=$(cat godot-cpp/.precision)
+    fi
     if [ ! -f godot-cpp/.version ] || [ "$(cat godot-cpp/.version)" != "$GODOT_CPP_VERSION" ] \
-        || [ "$other_pointer_size" = true ]; then
+        || [ "$other_pointer_size" = true ] || [ "$cached_precision" != "$PRECISION" ]; then
         rm -rf godot-cpp
         git clone --depth 1 --branch "${GODOT_CPP_VERSION}" \
             https://github.com/godotengine/godot-cpp.git godot-cpp
     fi
 
-    local gcpp_flags="platform=${PLATFORM} target=${BUILD_TARGET}"
+    local gcpp_flags="platform=${PLATFORM} target=${BUILD_TARGET} precision=${PRECISION}"
     if [ -n "$ARCH" ]; then
         gcpp_flags="$gcpp_flags arch=${ARCH}"
     fi
@@ -207,7 +226,17 @@ build_godotcpp() {
     (cd godot-cpp && scons $gcpp_flags)
 
     echo "$GODOT_CPP_VERSION" > godot-cpp/.version
+    echo "$PRECISION" > godot-cpp/.precision
     echo -e "${GREEN}godot-cpp built successfully!${NC}"
+}
+
+extract_zip() {
+    if [ "$PLATFORM" = windows ]; then
+        # Git Bash may lack unzip. CI already sets up Python for SCons.
+        python -m zipfile -e "$1" "$2"
+    else
+        unzip -q "$1" -d "$2"
+    fi
 }
 
 # Function to download livekit
@@ -222,7 +251,7 @@ fetch_livekit() {
     
     echo -e "${YELLOW}Extracting...${NC}"
     if [[ "$LIVEKIT_ARCHIVE" == *.zip ]]; then
-        unzip -q "${LIVEKIT_ARCHIVE}" -d ${LIVEKIT_SDK_DIR}
+        extract_zip "$LIVEKIT_ARCHIVE" "$LIVEKIT_SDK_DIR"
         local inner_dir=$(ls livekit-sdk)
         if [ -d "${LIVEKIT_SDK_DIR}/${inner_dir}/include" ]; then
             mv ${LIVEKIT_SDK_DIR}/${inner_dir}/* ${LIVEKIT_SDK_DIR}/
@@ -276,6 +305,9 @@ build_livekit_sdk() {
             -DCMAKE_TOOLCHAIN_FILE="${ndk_root}/build/cmake/android.toolchain.cmake"
             -DANDROID_ABI="$android_abi"
             -DANDROID_PLATFORM=android-24
+            # 16 KB pages (Android 15+, required on Google Play).
+            -DANDROID_SUPPORT_FLEXIBLE_PAGE_SIZES=ON
+            -DCMAKE_SHARED_LINKER_FLAGS=-Wl,-z,max-page-size=16384
             -DANDROID_STL=c++_shared
         )
     else
@@ -295,6 +327,12 @@ build_livekit_sdk() {
         )
         # Cargo builds the FFI, and Rust takes the minimum iOS version from the environment.
         export IPHONEOS_DEPLOYMENT_TARGET="$IOS_MIN_VERSION"
+    fi
+
+    if [ "$PLATFORM" == "android" ]; then
+        # Cargo links the FFI library: 16 KB pages there too.
+        local rust_env="CARGO_TARGET_$(echo "$rust_target" | tr 'a-z-' 'A-Z_')_RUSTFLAGS"
+        export "$rust_env=-C link-arg=-Wl,-z,max-page-size=16384"
     fi
 
     rm -rf "${LIVEKIT_SDK_DIR}" "$work_dir"
@@ -369,6 +407,14 @@ fetch_livekit_js() {
     echo -e "${GREEN}livekit-client downloaded successfully!${NC}"
 }
 
+frametap_version_key() {
+    if [ "$PLATFORM" == macos ]; then
+        echo "${FRAMETAP_VERSION}-${ARCH}-$(git hash-object patches/frametap-macos.patch)"
+    else
+        echo "$FRAMETAP_VERSION"
+    fi
+}
+
 # Function to check if frametap cache is valid
 check_frametap_cache() {
     echo -e "${YELLOW}Checking frametap cache...${NC}"
@@ -378,9 +424,7 @@ check_frametap_cache() {
         return 1
     fi
 
-    local version_key="$FRAMETAP_VERSION"
-    [ "$PLATFORM" == "macos" ] && version_key="${FRAMETAP_VERSION}-${ARCH}"
-    if [ -f "frametap/.version" ] && [ "$(cat frametap/.version)" = "$version_key" ]; then
+    if [ -f "frametap/.version" ] && [ "$(cat frametap/.version)" = "$(frametap_version_key)" ]; then
         echo -e "${GREEN}frametap cache is valid!${NC}"
         return 0
     fi
@@ -393,22 +437,30 @@ check_frametap_cache() {
 fetch_frametap() {
     echo -e "${YELLOW}Fetching frametap for ${PLATFORM}...${NC}"
 
-    local archive
-    if [ "$PLATFORM" == "macos" ]; then
-        archive="frametap-lib-${PLATFORM}-${ARCH}.zip"
-    else
-        archive="frametap-lib-${PLATFORM}.zip"
-    fi
-    local url="https://github.com/krazyjakee/frametap/releases/download/v${FRAMETAP_VERSION}/${archive}"
-
     rm -rf frametap
     mkdir -p frametap
+    if [ "$PLATFORM" == "macos" ]; then
+        # v0.1.3 needs a session lifetime fix for late ScreenCaptureKit callbacks.
+        local commit=0de5af7f1e7287f5ee76f236202c14fe3c34855d
+        curl -fsSL "https://codeload.github.com/krazyjakee/frametap/tar.gz/$commit" -o frametap/source.tar.gz
+        verify_checksum frametap/source.tar.gz e4aab9d0f9375fda5f9447e742ecb6a8b86422ff7d8063cbab5619e4e4873a5a
+        tar -xzf frametap/source.tar.gz -C frametap --strip-components=1
+        touch frametap/.gdignore
+        git apply --directory=frametap patches/frametap-macos.patch
+        (cd frametap && scons macos_arch="$ARCH" libframetap.a)
+        mkdir -p frametap/lib
+        mv frametap/libframetap.a frametap/lib/
+        frametap_version_key > frametap/.version
+        return
+    fi
 
+    local archive="frametap-lib-${PLATFORM}.zip"
+    local url="https://github.com/krazyjakee/frametap/releases/download/v${FRAMETAP_VERSION}/${archive}"
     echo -e "${YELLOW}Downloading ${url}...${NC}"
     curl -sL "${url}" -o "${archive}"
 
     echo -e "${YELLOW}Extracting...${NC}"
-    unzip -q "${archive}" -d frametap
+    extract_zip "$archive" frametap
 
     # If the zip has a nested directory, flatten it
     local inner_dir=$(ls frametap)
@@ -418,9 +470,7 @@ fetch_frametap() {
     fi
 
     rm "${archive}"
-    local version_key="$FRAMETAP_VERSION"
-    [ "$PLATFORM" == "macos" ] && version_key="${FRAMETAP_VERSION}-${ARCH}"
-    echo "$version_key" > frametap/.version
+    frametap_version_key > frametap/.version
     echo -e "${GREEN}frametap downloaded and extracted successfully!${NC}"
 }
 
@@ -431,6 +481,15 @@ check_livekit_cache() {
     if [ ! -d "${LIVEKIT_SDK_DIR}/include/livekit" ] || [ ! -d "${LIVEKIT_SDK_DIR}/lib" ]; then
         echo -e "${RED}Cache miss: livekit SDK not found${NC}"
         return 1
+    fi
+
+    # An interrupted or damaged build must not be used, whatever its version says.
+    if [ "$PLATFORM" == "android" ]; then
+        if [ ! -f "${LIVEKIT_SDK_DIR}/java/libwebrtc.jar" ] ||
+            ! android_libs_support_16k_pages "${ANDROID_SDK_LIBS[@]/#/${LIVEKIT_SDK_DIR}/lib/}"; then
+            echo -e "${RED}Cache miss: livekit SDK is incomplete or invalid${NC}"
+            return 1
+        fi
     fi
 
     if [ -f "${LIVEKIT_SDK_DIR}/.version" ] && [ "$(cat ${LIVEKIT_SDK_DIR}/.version)" = "$(livekit_version_key)" ]; then
@@ -469,7 +528,7 @@ install_dependencies() {
         fi
         
     elif [ "$PLATFORM" == "windows" ]; then
-        local required_tools=("scons" "curl" "unzip")
+        local required_tools=("scons" "curl" "python")
         local missing_tools=()
         
         for tool in "${required_tools[@]}"; do
@@ -568,10 +627,52 @@ install_dependencies() {
     echo -e "${GREEN}All required dependencies are available${NC}"
 }
 
+# Checks that each of the given Android libraries exists, is readable as ELF, and has all of its LOAD
+# segments aligned to at least 16 KB: Android 15+ devices with 16 KB pages warn about (and Google Play
+# refuses) apps whose libraries are not. Reports every library that falls short.
+# Returns the result explicitly, since `set -e` doesn't apply in functions called as a condition.
+android_libs_support_16k_pages() {
+    local ndk_root="${ANDROID_NDK_ROOT:-$ANDROID_NDK_HOME}"
+    local readelf
+    readelf=$(ls "$ndk_root"/toolchains/llvm/prebuilt/*/bin/llvm-readelf 2>/dev/null | head -n 1)
+    if [ -z "$readelf" ]; then
+        echo -e "${RED}llvm-readelf not found in the NDK: cannot check 16 KB page alignment${NC}"
+        return 1
+    fi
+    local lib name headers aligns align ok=true
+    for lib in "$@"; do
+        name=$(basename "$lib")
+        if [ ! -f "$lib" ]; then
+            echo -e "${RED}${name}: missing (expected at ${lib})${NC}"
+            ok=false
+            continue
+        fi
+        if ! headers=$("$readelf" -lW "$lib" 2>&1); then
+            echo -e "${RED}${name}: llvm-readelf failed: ${headers}${NC}"
+            ok=false
+            continue
+        fi
+        aligns=$(echo "$headers" | awk '$1 == "LOAD" { print $NF }')
+        if [ -z "$aligns" ]; then
+            echo -e "${RED}${name}: no LOAD segments, so not a valid shared library${NC}"
+            ok=false
+            continue
+        fi
+        for align in $aligns; do
+            if ! [[ "$align" =~ ^0x[0-9a-fA-F]+$ ]] || [ $((align)) -lt 16384 ]; then
+                echo -e "${RED}${name}: LOAD segments aligned to ${align}, not 16 KB${NC}"
+                ok=false
+                break
+            fi
+        done
+    done
+    [ "$ok" = true ]
+}
+
 # Function to build the main project
 build_main_project() {
     echo -e "${YELLOW}Building main project (${BUILD_TARGET})...${NC}"
-    scons $SCONS_FLAGS target=$BUILD_TARGET
+    scons $SCONS_FLAGS target=$BUILD_TARGET precision=$PRECISION
     echo -e "${GREEN}Main project build completed!${NC}"
     
     # Copy shared libraries next to the Godot GDExtension library so they can be loaded
@@ -579,9 +680,16 @@ build_main_project() {
     if [ "$PLATFORM" == "android" ]; then
         local dep_dir="addons/godot-livekit/bin/android-${ARCH}"
         mkdir -p "$dep_dir"
-        cp ${LIVEKIT_SDK_DIR}/lib/*.so "$dep_dir/" || true
+        # Cleared first, so that an earlier build's libraries can't stand in for missing ones.
+        rm -f "$dep_dir"/*.so
+        cp "${LIVEKIT_SDK_DIR}"/lib/*.so "$dep_dir/"
         # The editor adds it to Android exports (src/livekit_editor_plugin.cpp). It's the same for every ABI.
         cp "${LIVEKIT_SDK_DIR}/java/libwebrtc.jar" addons/godot-livekit/bin/
+        if ! android_libs_support_16k_pages "addons/godot-livekit/bin/libgodot-livekit.android.${ARCH}.so" \
+            "${ANDROID_SDK_LIBS[@]/#/$dep_dir/}"; then
+            exit 1
+        fi
+        echo -e "${GREEN}Android libraries are aligned to 16 KB pages${NC}"
     elif [ "$PLATFORM" == "web" ]; then
         # livekit-client is embedded in the wasm, so its license ships alongside it.
         cp livekit-js/LICENSE addons/godot-livekit/bin/livekit-client-LICENSE.txt
@@ -659,7 +767,8 @@ livekit_version_key() {
         echo "${LIVEKIT_VERSION}-${ARCH}"
     elif [ "$BUILD_LIVEKIT_SDK" = true ]; then
         # A changed patch needs a rebuild.
-        echo "${LIVEKIT_VERSION}-${PLATFORM}-${ARCH}$([ "$IOS_SIMULATOR" = true ] && echo -simulator)-$(git hash-object "$LIVEKIT_MOBILE_PATCH" | cut -c1-12)"
+        # -16k: Android SDK builds from before 16 KB page alignment need a rebuild too.
+        echo "${LIVEKIT_VERSION}-${PLATFORM}-${ARCH}$([ "$IOS_SIMULATOR" = true ] && echo -simulator)$([ "$PLATFORM" == "android" ] && echo -16k)-$(git hash-object "$LIVEKIT_MOBILE_PATCH" | cut -c1-12)"
     else
         echo "$LIVEKIT_VERSION"
     fi
@@ -678,6 +787,9 @@ main() {
         case "$arg" in
             --debug)
                 BUILD_TARGET="template_debug"
+                ;;
+            precision=single|precision=double)
+                PRECISION="${arg#precision=}"
                 ;;
             linux|macos|windows|android|ios|web)
                 platform_arg="$arg"
@@ -719,7 +831,7 @@ main() {
             ;;
     esac
 
-    echo -e "${BLUE}Platform: ${PLATFORM}, Architecture: ${ARCH}${NC}"
+    echo -e "${BLUE}Platform: ${PLATFORM}, Architecture: ${ARCH}, Precision: ${PRECISION}${NC}"
     echo ""
 
     install_dependencies
@@ -754,4 +866,7 @@ main() {
     echo -e "${BLUE}Built for: ${PLATFORM} (${ARCH})${NC}"
 }
 
-main "$@"
+# Skipped when sourced, so that test_build.sh can call the functions.
+if [ "${BASH_SOURCE[0]}" = "$0" ]; then
+    main "$@"
+fi

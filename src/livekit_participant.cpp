@@ -7,7 +7,6 @@
 #include <godot_cpp/variant/utility_functions.hpp>
 
 #include <livekit/rpc_error.h>
-#include <livekit/track.h>
 
 #include <algorithm>
 
@@ -98,7 +97,7 @@ void LiveKitLocalParticipant::_bind_methods() {
     ClassDB::bind_method(D_METHOD("set_metadata", "metadata"), &LiveKitLocalParticipant::set_metadata);
     ClassDB::bind_method(D_METHOD("set_name", "name"), &LiveKitLocalParticipant::set_name);
     ClassDB::bind_method(D_METHOD("set_attributes", "attributes"), &LiveKitLocalParticipant::set_attributes);
-    ClassDB::bind_method(D_METHOD("set_track_subscription_permissions", "allow_all", "allowed_identities"), &LiveKitLocalParticipant::set_track_subscription_permissions);
+    ClassDB::bind_method(D_METHOD("set_track_subscription_permissions", "allow_all_participants", "allowed_identities"), &LiveKitLocalParticipant::set_track_subscription_permissions, DEFVAL(PackedStringArray()));
     ClassDB::bind_method(D_METHOD("get_track_publications"), &LiveKitLocalParticipant::get_track_publications);
     ClassDB::bind_method(D_METHOD("publish_track", "track", "options"), &LiveKitLocalParticipant::publish_track, DEFVAL(Dictionary()));
     ClassDB::bind_method(D_METHOD("unpublish_track", "track_sid"), &LiveKitLocalParticipant::unpublish_track);
@@ -193,7 +192,8 @@ void LiveKitLocalParticipant::set_attributes(const Dictionary &attributes) {
     call_sdk("LiveKitLocalParticipant::set_attributes", [&] { lp->setAttributes(attrs); });
 }
 
-void LiveKitLocalParticipant::set_track_subscription_permissions(bool allow_all, const PackedStringArray &allowed_identities) {
+// Chooses who may subscribe to the local participant's tracks: everyone, or only those with the given identities.
+void LiveKitLocalParticipant::set_track_subscription_permissions(bool allow_all_participants, const PackedStringArray &allowed_identities) {
     auto lp = get_native_local_participant();
     if (!lp) {
         UtilityFunctions::push_error("LiveKitLocalParticipant::set_track_subscription_permissions: not bound");
@@ -201,14 +201,15 @@ void LiveKitLocalParticipant::set_track_subscription_permissions(bool allow_all,
     }
 
     std::vector<livekit::ParticipantTrackPermission> permissions;
-    for (int i = 0; i < allowed_identities.size(); i++) {
+    permissions.reserve(allowed_identities.size());
+    for (const String &identity : allowed_identities) {
         livekit::ParticipantTrackPermission permission;
-        permission.participant_identity = std::string(allowed_identities[i].utf8().get_data());
+        permission.participant_identity = std::string(identity.utf8().get_data());
         permission.allow_all = true;
-        permissions.push_back(permission);
+        permissions.push_back(std::move(permission));
     }
     call_sdk("LiveKitLocalParticipant::set_track_subscription_permissions",
-            [&] { lp->setTrackSubscriptionPermissions(allow_all, permissions); });
+            [&] { lp->setTrackSubscriptionPermissions(allow_all_participants, permissions); });
 }
 
 Dictionary LiveKitLocalParticipant::get_track_publications() const {
@@ -289,6 +290,15 @@ void LiveKitLocalParticipant::unpublish_track(const String &track_sid) {
         return;
     }
     std::string sid = track_sid.utf8().get_data();
+    // The SDK's FFI unwraps its lookup of the SID, so an unknown one is a Rust panic that aborts the
+    // whole app (no exception call_sdk could catch). Easy to reach: passing the track itself, which
+    // Godot turns into a string such as "<LiveKitLocalAudioTrack#...>".
+    const auto &pubs = lp->trackPublications();
+    if (pubs.find(sid) == pubs.end()) {
+        UtilityFunctions::push_error("LiveKitLocalParticipant::unpublish_track: no published track has SID \"", track_sid,
+                "\" (pass LiveKitTrackPublication.get_sid() or a key of get_track_publications())");
+        return;
+    }
     if (!call_sdk("LiveKitLocalParticipant::unpublish_track", [&] { lp->unpublishTrack(sid); })) {
         return;
     }
