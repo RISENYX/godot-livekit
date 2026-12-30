@@ -19,6 +19,11 @@ if platform == 'web':
     Exit(1)
 
 target = ARGUMENTS.get('target', 'template_release')
+precision = ARGUMENTS.get('precision', 'single')
+if precision not in ('single', 'double'):
+    print("ERROR: precision must be single or double")
+    Exit(1)
+precision_suffix = '.double' if precision == 'double' else ''
 if platform in ('android', 'macos', 'ios'):
     arch = ARGUMENTS.get('arch', 'arm64')
 else:
@@ -116,6 +121,11 @@ if is_android:
         env.Append(CCFLAGS=['-march=armv8-a'])
     env.Append(CXXFLAGS=['-std=c++20'])
     env.Append(LINKFLAGS=[f'--target={android_target}', f'--sysroot={ndk_sysroot}'])
+    # 16 KB pages (Android 15+, required on Google Play): align LOAD segments to 16 KB.
+    env.Append(LINKFLAGS=['-Wl,-z,max-page-size=16384'])
+    # On a macOS host SCons loads its applelink tool, whose SHLINKFLAGS is -dynamiclib. The NDK's
+    # clang ignores that, links an executable, and fails with "undefined symbol: main".
+    env['SHLINKFLAGS'] = ['$LINKFLAGS', '-shared']
     env.Append(CPPDEFINES=['ANDROID_ENABLED', 'UNIX_ENABLED'])
 elif is_ios:
     min_version_flag = (f'-mios-simulator-version-min={ios_min_version}' if ios_simulator
@@ -154,19 +164,23 @@ else:
     lib_ext = '.a'
     lib_prefix = 'lib'
 
+# Match godot-cpp's precision-dependent real_t ABI and library suffix.
+if precision == 'double':
+    env.Append(CPPDEFINES=['REAL_T_IS_DOUBLE'])
+
 # Add godot-cpp library
 if platform == 'macos':
     # On macOS, if we build for arm64 or x86_64, we might still want to use the universal godot-cpp lib if specific arch isn't there
-    godot_cpp_lib_specific = f"{lib_prefix}godot-cpp.{platform}.{target}.{arch}{lib_ext}"
-    godot_cpp_lib_uni = f"{lib_prefix}godot-cpp.{platform}.{target}.universal{lib_ext}"
+    godot_cpp_lib_specific = f"{lib_prefix}godot-cpp.{platform}.{target}{precision_suffix}.{arch}{lib_ext}"
+    godot_cpp_lib_uni = f"{lib_prefix}godot-cpp.{platform}.{target}{precision_suffix}.universal{lib_ext}"
     if os.path.exists(os.path.join('godot-cpp', 'bin', godot_cpp_lib_specific)):
         godot_cpp_lib = godot_cpp_lib_specific
     else:
         godot_cpp_lib = godot_cpp_lib_uni
 elif ios_simulator:
-    godot_cpp_lib = f"{lib_prefix}godot-cpp.{platform}.{target}.{arch}.simulator{lib_ext}"
+    godot_cpp_lib = f"{lib_prefix}godot-cpp.{platform}.{target}{precision_suffix}.{arch}.simulator{lib_ext}"
 else:
-    godot_cpp_lib = f"{lib_prefix}godot-cpp.{platform}.{target}.{arch}{lib_ext}"
+    godot_cpp_lib = f"{lib_prefix}godot-cpp.{platform}.{target}{precision_suffix}.{arch}{lib_ext}"
 
 env.Append(LIBS=[File(os.path.join('godot-cpp', 'bin', godot_cpp_lib))])
 

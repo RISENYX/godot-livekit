@@ -19,7 +19,7 @@ Represents a LiveKit room. Handles connecting, disconnecting, and room-level sig
 *   `auto_poll: bool` (default `true`): When `true`, the built-in frame-level poller automatically calls `poll_events()` every frame — no `_process()` code needed. Set to `false` if you prefer to call `poll_events()` manually.
 
 **Methods:**
-*   `connect_to_room(url: String, token: String, options: Dictionary) -> bool`: Starts connecting to a LiveKit server using the provided WebSocket URL and access token. The connection runs on a background thread and never blocks the main thread — always returns `true` to indicate the connection attempt was started. The actual result arrives via the `connected` or `connection_failed` signals. Options: `auto_subscribe` (default `true`), `dynacast` (default `false`), `auto_reconnect` (default `true`), `connect_timeout` (default `15.0` seconds, `0` to disable), `e2ee` (a `LiveKitE2eeOptions`).
+*   `connect_to_room(url: String, token: String, options: Dictionary) -> bool`: Starts connecting to a LiveKit server using the provided WebSocket URL and access token. The connection runs on a background thread and never blocks the main thread — always returns `true` to indicate the connection attempt was started. The actual result arrives via the `connected` or `connection_failed` signals. Options: `auto_subscribe` (default `true`), `dynacast` (default `false`), `auto_reconnect` (default `true`), `connect_timeout` (default `15.0` seconds, `0` to disable the wrapper deadline and preserve the native SDK default; positive values also set the native SDK signaling connection-attempt timeout), `e2ee` (a `LiveKitE2eeOptions`).
 *   `disconnect_from_room()`: Disconnects from the current room. This is always non-blocking — background threads are given a short grace period and then detached if still running.
 *   `poll_events()`: Drains the event queue and emits any pending signals. Called automatically every frame when `auto_poll` is `true` (the default). If `auto_poll` is `false`, call this manually in `_process()`. Also checks `connect_timeout` and emits `connection_failed` if the timeout has elapsed.
 *   `set_auto_poll(enabled: bool)`: Enables or disables automatic per-frame polling.
@@ -88,9 +88,10 @@ Represents the local user. Handles publishing tracks, data, and RPC.
 *   `set_metadata(metadata: String)`: Sets the local participant's metadata.
 *   `set_name(name: String)`: Sets the local participant's display name.
 *   `set_attributes(attributes: Dictionary)`: Sets the local participant's attributes.
+*   `set_track_subscription_permissions(allow_all_participants: bool, allowed_identities: PackedStringArray = [])`: Chooses who may subscribe to the local participant's tracks: everyone (the default), or only participants with the given identities. The server enforces it, also for tracks that are already subscribed to. Each call replaces the previous permissions.
 *   `get_track_publications() -> Dictionary`: Returns published track publications.
 *   `publish_track(track: LiveKitTrack, options: Dictionary) -> LiveKitLocalTrackPublication`: Publishes a local track to the room.
-*   `unpublish_track(track_sid: String)`: Unpublishes a track by its SID.
+*   `unpublish_track(track_sid: String)`: Unpublishes a track by its SID (`LiveKitTrackPublication.get_sid()`, or a key of `get_track_publications()`). A SID that is not one of this participant's publications is refused with an error, and nothing is unpublished.
 *   `perform_rpc(destination: String, method: String, payload: String, timeout: float)`: Performs an asynchronous remote procedure call to another participant. The result is delivered via the `rpc_response_received` signal; errors via the `rpc_error` signal.
 *   `register_rpc_method(method: String)`: Registers a method name to receive RPC calls. Invocations are reported through `rpc_method_invoked`. Replying isn't supported yet, so callers always receive an empty response.
 *   `unregister_rpc_method(method: String)`: Unregisters an RPC method.
