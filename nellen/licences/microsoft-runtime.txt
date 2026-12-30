@@ -1,0 +1,4 @@
+msvcp140.dll, vcruntime140.dll and vcruntime140_1.dll are the Microsoft Visual C++ Runtime
+(c) Microsoft Corporation. All rights reserved.
+They are "Distributable Code" of Visual Studio and are shipped unchanged beside the program that needs them:
+https://learn.microsoft.com/en-us/visualstudio/releases/2022/redistribution

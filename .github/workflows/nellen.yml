@@ -43,6 +43,13 @@ jobs:
       - name: Build
         shell: bash
         run: ./build.sh ${{ matrix.platform }}
+      - name: The runtime of Visual C++, for a Windows without it
+        if: matrix.platform == 'windows'
+        shell: bash
+        run: |
+          from=$(find '/c/Program Files/Microsoft Visual Studio' -type d -path '*Redist/MSVC/*/x64/Microsoft.VC*.CRT' ! -path '*onecore*' ! -path '*debug*' | sort -V | tail -1)
+          for one in msvcp140.dll vcruntime140.dll vcruntime140_1.dll; do cp "$from/$one" addons/godot-livekit/bin/; done
+          rm -f addons/godot-livekit/bin/*.exp addons/godot-livekit/bin/*.lib
       - name: What it needs of the system
         shell: bash
         run: |
